@@ -316,6 +316,13 @@ public:
         std::chrono::steady_clock::time_point m_startHost;
     };
 
+    // While on, guest code is charged the host time it takes in place of the
+    // cycles it would take an EE, so work the host does sooner (a load) ends
+    // sooner, and a slice of it counted off by Count is that long for real.
+    // Unlike an UnpacedScope, kept across a yield. Never on a stepped clock,
+    // which stands still while the guest works. On the EE executor only.
+    void setHostPaced(bool on) noexcept;
+
     // COP0 Count ticks once per EE cycle (ps2tek) and is one register for
     // every thread, so it reads off the scheduler's clock. A write sets the
     // offset from that clock.
@@ -500,6 +507,14 @@ private:
     uint32_t m_noYieldDepth = 0;
     bool m_unwinding = false;
     bool checkpointFires(uint32_t cycles) noexcept;
+    void chargeGuest(uint32_t cycles) noexcept;
+    void startHostCharge() noexcept;
+    bool m_hostPaced = false;
+    // Of the guest code not yet charged for: its own cycles, and where the
+    // two clocks stood as it began.
+    uint32_t m_uncharged = 0;
+    uint64_t m_chargedCycle = 0;
+    std::chrono::steady_clock::time_point m_chargedHost{};
     void requireYieldAllowed(const char *what) const;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};

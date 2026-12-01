@@ -60,7 +60,9 @@ namespace
     }
 
     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
-    constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+    constexpr uint32_t kHostChargeCycles = 4096u;
+    constexpr uint64_t kMaxHostChargeCycles = microsecondsToEeCycles(16000u);
+    constexpr uint64_t kAlarmTickCycles =microsecondsToEeCycles(kAlarmTickMicroseconds);
 
     template <typename Map>
     int allocatePositiveId(int &nextId, const Map &objects)
@@ -308,6 +310,7 @@ void EeScheduler::run()
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             m_unwinding = false;
+            startHostCharge();
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
@@ -403,7 +406,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 
 bool EeScheduler::checkpointFires(uint32_t cycles) noexcept
 {
-    accountCycles(cycles);
+    chargeGuest(cycles);
 
     // Pending events stay pending and are taken once the scope ends.
     if (m_noYieldDepth != 0u)
@@ -439,6 +442,55 @@ bool EeScheduler::checkpointFires(uint32_t cycles) noexcept
 
     renewTimeSlice();
     return false;
+}
+
+void EeScheduler::setHostPaced(bool on) noexcept
+{
+    on = on && !ps2x::host_clock::stepped();
+    if (on == m_hostPaced)
+    {
+        return;
+    }
+    m_hostPaced = on;
+    startHostCharge();
+}
+
+// From here, with what the guest waited out since the last charge left out.
+void EeScheduler::startHostCharge() noexcept
+{
+    if (m_hostPaced)
+    {
+        m_uncharged = 0u;
+        m_chargedCycle = m_eeCycle;
+        m_chargedHost = ps2x::host_clock::now();
+    }
+}
+
+void EeScheduler::chargeGuest(uint32_t cycles) noexcept
+{
+    if (!m_hostPaced)
+    {
+        accountCycles(cycles);
+        return;
+    }
+    // Some 14 us of an EE's at a time, the host's clock too slow to read at
+    // each checkpoint.
+    m_uncharged += cycles;
+    if (m_uncharged < kHostChargeCycles)
+    {
+        return;
+    }
+    // Less what was charged besides (a file read's host time).
+    const auto took = ps2x::host_clock::now() - m_chargedHost;
+    const uint64_t host = nanosecondsToEeCycles(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
+    const uint64_t counted = m_eeCycle - m_chargedCycle;
+    if (host > counted)
+    {
+        // A host stalled this long is the vblank's to make up.
+        accountCycles(static_cast<uint32_t>(std::min<uint64_t>(host - counted, kMaxHostChargeCycles)));
+    }
+    startHostCharge();
 }
 
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
